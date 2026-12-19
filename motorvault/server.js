@@ -33,8 +33,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
 
 app.disable('x-powered-by');
 if (process.env.NODE_ENV === 'production') app.set('trust proxy', 1);
-app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], scriptSrc: ["'self'", 'https://unpkg.com'], styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'], fontSrc: ["'self'", 'https://fonts.gstatic.com'], imgSrc: ["'self'", 'data:'], connectSrc: ["'self'"], objectSrc: ["'none'"], upgradeInsecureRequests: process.env.NODE_ENV === 'production' ? [] : null } } }));
-app.use(express.json({limit:'80kb'}));
+app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], scriptSrc: ["'self'", 'https://unpkg.com'], styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'], fontSrc: ["'self'", 'https://fonts.gstatic.com'], imgSrc: ["'self'", 'data:', 'blob:'], connectSrc: ["'self'"], objectSrc: ["'none'"], upgradeInsecureRequests: process.env.NODE_ENV === 'production' ? [] : null } } }));
+app.use(express.json({limit:'7mb'}));
+app.use('/api/v2/unlock', rateLimit({ windowMs: 15*60*1000, limit: 12, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api/auth', rateLimit({ windowMs: 15*60*1000, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api', (req,res,next) => {
   if (!['GET','HEAD','OPTIONS'].includes(req.method)) {
@@ -64,6 +65,9 @@ function auth(req,res,next){
   if(!token) return fail(res,'Влез в профила си.',401);
   const row=db.prepare('SELECT u.id,u.name,u.email,u.role,s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?').get(hash(token));
   if(!row||row.expires_at<Date.now()) return fail(res,'Сесията е изтекла.',401);
+  const flags=db.prepare('SELECT disabled FROM users WHERE id=?').get(row.id);if(flags?.disabled)return fail(res,'Профилът е деактивиран.',403);
+  const locked=db.prepare('SELECT locked FROM sessions WHERE token_hash=?').get(hash(token));
+  if(locked?.locked && !['/api/v2/unlock','/api/v2/lock-status','/api/me','/api/auth/logout'].includes(req.path))return fail(res,'APP_LOCKED',423);
   req.user={id:row.id,name:row.name,email:row.email,role:row.role};next();
 }
 function owner(req,res){
@@ -93,7 +97,8 @@ function timeline(uid, vehicleId){
   const args=vehicleId?{user_id:uid,vehicle_id:vehicleId}:{user_id:uid};
   return [...db.prepare(`SELECT id,vehicle_id,date,'fuel' kind,'Зареждане' title,total amount,notes FROM fuel WHERE user_id=@user_id${vsql}`).all(args),
     ...db.prepare(`SELECT id,vehicle_id,date,'service' kind,title,cost amount,notes FROM services WHERE user_id=@user_id${vsql}`).all(args),
-    ...db.prepare(`SELECT id,vehicle_id,date,'expense' kind,title,amount,notes FROM expenses WHERE user_id=@user_id${vsql}`).all(args)]
+    ...db.prepare(`SELECT id,vehicle_id,date,'expense' kind,title,amount,notes FROM expenses WHERE user_id=@user_id${vsql}`).all(args),
+    ...db.prepare(`SELECT id,vehicle_id,record_date date,kind,title,cost amount,'' notes FROM vault_records WHERE user_id=@user_id${vsql}`).all(args)]
     .sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id).slice(0,60);
 }
 app.get('/api/bootstrap',handle((req,res)=>{
@@ -172,7 +177,10 @@ app.put('/api/vehicles/:id',auth,handle((req,res)=>{
 }));
 app.delete('/api/vehicles/:id',auth,handle((req,res)=>{
   if(!owner(req,res))return;
-  db.prepare('DELETE FROM vehicles WHERE id=? AND user_id=?').run(Number(req.params.id),req.user.id);res.json({ok:true});
+  const media=db.prepare('SELECT filename FROM vault_media WHERE vehicle_id=? AND user_id=?').all(Number(req.params.id),req.user.id);
+  db.prepare('DELETE FROM vehicles WHERE id=? AND user_id=?').run(Number(req.params.id),req.user.id);
+  for(const item of media){try{fs.unlinkSync(path.join(DATA_DIR,'media',item.filename))}catch{}}
+  res.json({ok:true});
 }));
 app.get('/api/vehicles/:id/details',auth,handle((req,res)=>{
   const v=owner(req,res);if(!v)return;
@@ -251,7 +259,10 @@ app.get('/api/export',auth,handle((req,res)=>{
   res.setHeader('Content-Disposition',`attachment; filename="motorvault-backup-${new Date().toISOString().slice(0,10)}.json"`);
   res.setHeader('Content-Type','application/json; charset=utf-8');res.send(JSON.stringify(data,null,2));
 }));
-app.use(express.static(path.join(__dirname,'public'),{index:'index.html',maxAge: '1h'}));
+require('./extension')({app,db,auth,handle,fail,int,str,date,DATA_DIR,hash,cookies});
+require('./ultimate')({app,db,auth,handle,fail,int,str});
+require('./admin-data')({app,db,auth,handle,fail,int,str});
+app.use(express.static(path.join(__dirname,'public'),{index:'index.html',maxAge: '0',setHeaders(res,file){if(/\.(?:css|js|html)$/.test(file))res.setHeader('Cache-Control','no-cache, must-revalidate')}}));
 app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
 app.use((err,req,res,next)=>{console.error(err);fail(res,'Невалидна заявка.',400)});
 setInterval(()=>{try{db.prepare('DELETE FROM sessions WHERE expires_at<?').run(Date.now());db.prepare('DELETE FROM invitations WHERE expires_at<?').run(Date.now());}catch(e){console.error(e)}},3600000).unref();
