@@ -1,6 +1,6 @@
 {
   "name": "motorvault",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "private": true,
   "description": "MotorVault 3.0: private garage command center with full theme engine, journals, analytics and admin feature control",
   "main": "server.js",
@@ -9,7 +9,7 @@
     "dev": "node --watch server.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22 <23"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
